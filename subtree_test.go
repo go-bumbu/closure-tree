@@ -125,6 +125,13 @@ func TestSubtreeIDsFiltered(t *testing.T) {
 				c.check(name+": prune strictly below", c.sub(a, f, closuretree.DepthRange(1, -1)), "a1")
 				// the requested ancestor must match although the range leaves it out
 				c.check(name+": an ancestor that does not match, strictly below", c.sub([]string{"x"}, f, closuretree.DepthRange(1, -1)))
+				// the ancestors as a subquery, which the prune check renders a second time
+				ancestors := gdb.Table(ct.NodeTableName()).Select("node_id").Where("name IN ?", []string{"a", "x2"})
+				of, err := ct.SubtreeIDsOf(tenantF, ancestors, f)
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.check(name+": prune with two ancestors as a subquery", of, "a", "a1", "x2", "x21")
 			}
 		})
 	}

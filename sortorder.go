@@ -42,8 +42,8 @@ func (ct *Tree) computeSortOrder(tx *gorm.DB, parentID, afterNodeID uint, tenant
 		var minOrder *float64
 		row := tx.Raw(
 			fmt.Sprintf(`SELECT MIN(n.sort_order) FROM %s n
-JOIN %s r ON r.descendant_id = n.node_id AND r.depth = 1 AND r.tenant = n.tenant
-WHERE r.ancestor_id = ? AND n.tenant = ?`, ct.nodesTbl, ct.relationsTbl),
+JOIN %s r%s ON r.descendant_id = n.node_id AND r.depth = 1 AND r.tenant = n.tenant
+WHERE r.ancestor_id = ? AND n.tenant = ?`, ct.nodesTbl, ct.relationsTbl, ct.childIndexHint()),
 			parentID, tenant,
 		).Row()
 		if err := row.Scan(&minOrder); err != nil {
@@ -70,11 +70,11 @@ WHERE r.ancestor_id = ? AND n.tenant = ?`, ct.nodesTbl, ct.relationsTbl),
 	var nextOrder *float64
 	row := tx.Raw(
 		fmt.Sprintf(`SELECT n.sort_order FROM %s n
-JOIN %s r ON r.descendant_id = n.node_id AND r.depth = 1 AND r.tenant = n.tenant
+JOIN %s r%s ON r.descendant_id = n.node_id AND r.depth = 1 AND r.tenant = n.tenant
 WHERE r.ancestor_id = ? AND n.tenant = ? AND n.node_id != ?
   AND (n.sort_order > ? OR (n.sort_order = ? AND n.node_id > ?))
 ORDER BY n.sort_order ASC, n.node_id ASC
-LIMIT 1`, ct.nodesTbl, ct.relationsTbl),
+LIMIT 1`, ct.nodesTbl, ct.relationsTbl, ct.childIndexHint()),
 		parentID, tenant, afterNodeID, afterOrder, afterOrder, afterNodeID,
 	).Row()
 	if err := row.Scan(&nextOrder); err != nil {
@@ -122,8 +122,8 @@ func (ct *Tree) lastSortOrder(tx *gorm.DB, parentID, excludeID uint, tenant stri
 	var maxOrder *float64
 	err = tx.Raw(
 		fmt.Sprintf(`SELECT MAX(n.sort_order) FROM %s n
-JOIN %s r ON r.descendant_id = n.node_id AND r.depth = 1 AND r.tenant = n.tenant
-WHERE r.ancestor_id = ? AND n.tenant = ? AND n.node_id != ?`, ct.nodesTbl, ct.relationsTbl),
+JOIN %s r%s ON r.descendant_id = n.node_id AND r.depth = 1 AND r.tenant = n.tenant
+WHERE r.ancestor_id = ? AND n.tenant = ? AND n.node_id != ?`, ct.nodesTbl, ct.relationsTbl, ct.childIndexHint()),
 		parentID, tenant, excludeID,
 	).Scan(&maxOrder).Error
 	if err != nil {
@@ -196,9 +196,9 @@ func (ct *Tree) Renormalize(ctx context.Context, parentID uint, tenant string) e
 	}
 	return ct.writeTx(ctx, tenant, func(tx *gorm.DB) (txErr error) {
 		sqlstr := fmt.Sprintf(`SELECT n.node_id FROM %s n
-JOIN %s r ON r.descendant_id = n.node_id AND r.depth = 1 AND r.tenant = n.tenant
+JOIN %s r%s ON r.descendant_id = n.node_id AND r.depth = 1 AND r.tenant = n.tenant
 WHERE r.ancestor_id = ? AND n.tenant = ?
-ORDER BY n.sort_order ASC, n.node_id ASC`, ct.nodesTbl, ct.relationsTbl)
+ORDER BY n.sort_order ASC, n.node_id ASC`, ct.nodesTbl, ct.relationsTbl, ct.childIndexHint())
 
 		rows, err := tx.Raw(sqlstr, parentID, tenant).Rows()
 		if err != nil {

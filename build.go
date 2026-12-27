@@ -167,12 +167,11 @@ func findCycleNodes(nodeIDs []uint, parent map[uint]uint) []uint {
 	return cyclic
 }
 
-// closureBatchRows is the number of closure rows BuildFromParents inserts per statement, with four
-// bound values each.
+// closureBatchRows is the number of closure rows BuildFromParents inserts per statement, with one
+// bound value each, the tenant.
 const closureBatchRows = 1000
 
-// sortBatchRows is the number of nodes whose sort_order one statement of BuildFromParents sets,
-// with three bound values each: two in the CASE and one in the IN list.
+// sortBatchRows is the number of nodes whose sort_order one statement of BuildFromParents sets.
 const sortBatchRows = 500
 
 // BuildFromParents writes the closure rows of the tenant's existing node rows from one ParentLink
@@ -253,20 +252,40 @@ func (ct *Tree) writeClosure(tx *gorm.DB, tenant string, plan *buildPlan) error 
 		return stack
 	}
 
-	rels := make([]closureTree, 0, closureBatchRows)
+	// The statement is written by hand: gorm's Create of a slice reads every value by reflection,
+	// and binding four values per row is slow on the pure-Go SQLite driver, whose cost of binding
+	// grows with the square of the values in a statement. The ids and depths are integers the
+	// library computed, so they are written into the statement as numbers; only the tenant is bound.
+	head := "INSERT INTO " + ct.relationsTbl + " (ancestor_id, descendant_id, tenant, depth) VALUES "
+	var sb strings.Builder
+	args := make([]any, 0, closureBatchRows)
+	num := make([]byte, 0, 24)
 	flush := func() error {
-		if len(rels) == 0 {
+		if len(args) == 0 {
 			return nil
 		}
-		if err := tx.Table(ct.relationsTbl).Create(&rels).Error; err != nil {
+		if err := tx.Exec(sb.String(), args...).Error; err != nil {
 			return fmt.Errorf("buildFromParents: failed to insert closure rows: %w", err)
 		}
-		rels = rels[:0]
+		sb.Reset()
+		args = args[:0]
 		return nil
 	}
 	add := func(ancestor, descendant uint, depth int) error {
-		rels = append(rels, closureTree{AncestorID: ancestor, DescendantID: descendant, Tenant: tenant, Depth: depth})
-		if len(rels) < closureBatchRows {
+		if len(args) == 0 {
+			sb.WriteString(head)
+		} else {
+			sb.WriteByte(',')
+		}
+		sb.WriteByte('(')
+		sb.Write(strconv.AppendUint(num[:0], uint64(ancestor), 10))
+		sb.WriteByte(',')
+		sb.Write(strconv.AppendUint(num[:0], uint64(descendant), 10))
+		sb.WriteString(",?,")
+		sb.Write(strconv.AppendInt(num[:0], int64(depth), 10))
+		sb.WriteByte(')')
+		args = append(args, tenant)
+		if len(args) < closureBatchRows {
 			return nil
 		}
 		return flush()
@@ -294,12 +313,13 @@ func (ct *Tree) writeClosure(tx *gorm.DB, tenant string, plan *buildPlan) error 
 // writeSortOrders sets sort_order to 10, 20, 30, ... in each sibling group of plan, sortBatchRows
 // nodes per statement:
 //
-//	UPDATE nodes SET sort_order = CASE node_id WHEN ? THEN ? + 0.0 ... END
-//	WHERE tenant = ? AND node_id BETWEEN ? AND ? AND node_id IN ?
+//	UPDATE nodes SET sort_order = CASE node_id WHEN 7 THEN 10.0 ... END
+//	WHERE tenant = ? AND node_id BETWEEN 7 AND 912 AND node_id IN (7, ...)
 //
-// Each result is written "? + 0.0": PostgreSQL gives a bare bound CASE result the type text, which
-// it does not assign to the numeric column; the addition makes it numeric. SQLite and MariaDB accept
-// the same form.
+// The ids and the orders are integers the library computed, so they are written into the statement
+// as numbers, each order with a decimal part so that it is numeric on every database; only the
+// tenant is bound. Binding them, three values per node, was slow on the pure-Go SQLite driver, whose
+// cost of binding grows with the square of the values in a statement.
 //
 // The nodes are written in id order and the BETWEEN bound, implied by the IN list, is the batch's
 // id range. Right after a bulk load PostgreSQL has no statistics for the node table, estimates
@@ -325,24 +345,30 @@ func (ct *Tree) writeSortOrders(tx *gorm.DB, tenant string, plan *buildPlan) err
 	}
 	sort.Slice(orders, func(i, j int) bool { return orders[i].id < orders[j].id })
 
+	num := make([]byte, 0, 24)
 	for start := 0; start < len(orders); start += sortBatchRows {
 		batch := orders[start:min(start+sortBatchRows, len(orders))]
 		var b strings.Builder
-		args := make([]any, 0, 2*len(batch)+4)
-		ids := make([]uint, len(batch))
 		fmt.Fprintf(&b, "UPDATE %s", ct.nodesTbl)
 		if ct.dialect == dialectMariaDB {
 			fmt.Fprintf(&b, " FORCE INDEX (%s)", ct.nodeIdx)
 		}
 		b.WriteString(" SET sort_order = CASE node_id")
-		for i, o := range batch {
-			b.WriteString(" WHEN ? THEN ? + 0.0")
-			args = append(args, o.id, o.order)
-			ids[i] = o.id
+		for _, o := range batch {
+			b.WriteString(" WHEN ")
+			b.Write(strconv.AppendUint(num[:0], uint64(o.id), 10))
+			b.WriteString(" THEN ")
+			b.Write(strconv.AppendFloat(num[:0], o.order, 'f', 1, 64))
 		}
-		b.WriteString(" END WHERE tenant = ? AND node_id BETWEEN ? AND ? AND node_id IN ?")
-		args = append(args, tenant, ids[0], ids[len(ids)-1], ids)
-		if err := tx.Exec(b.String(), args...).Error; err != nil {
+		fmt.Fprintf(&b, " END WHERE tenant = ? AND node_id BETWEEN %d AND %d AND node_id IN (", batch[0].id, batch[len(batch)-1].id)
+		for i, o := range batch {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.Write(strconv.AppendUint(num[:0], uint64(o.id), 10))
+		}
+		b.WriteByte(')')
+		if err := tx.Exec(b.String(), tenant).Error; err != nil {
 			return fmt.Errorf("buildFromParents: failed to set sort_order: %w", indexMissing(err, ct.nodesTbl, ct.nodeIdx))
 		}
 	}

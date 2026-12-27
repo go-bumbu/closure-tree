@@ -1,9 +1,11 @@
 package closuretree
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 )
 
@@ -126,7 +128,7 @@ func (ct *Tree) Descendants(ctx context.Context, parent uint, maxDepth int, tena
 	if err != nil {
 		return err
 	}
-	sqlstr, args := ct.descendantsSQL(p, false, parent, maxDepth, tenant)
+	sqlstr, args := ct.descendantsSQL(p, descRows, parent, maxDepth, tenant)
 	if err := ct.scanEach(ctx, sqlstr, args, toElem, "failed to execute query", add); err != nil {
 		reset()
 		return err
@@ -187,7 +189,7 @@ func (ct *Tree) DescendantIds(ctx context.Context, parent uint, maxDepth int, te
 	if maxDepth <= 0 {
 		maxDepth = absMaxDepth
 	}
-	sqlstr, args := ct.descendantsSQL(p, true, parent, maxDepth, tenant)
+	sqlstr, args := ct.descendantsSQL(p, descIDs, parent, maxDepth, tenant)
 	err = ct.db.WithContext(ctx).Raw(sqlstr, args...).Scan(&ids).Error
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch descendants: %w", err)
@@ -231,12 +233,10 @@ const absMaxDepth = 2147483647
 // always matches. Column names of every option are validated, so an unknown one returns
 // ErrUnknownColumn.
 //
-// Note: this uses a recursive CTE. MariaDB stops one after max_recursive_iterations steps (default
-// 1000) with only a warning, so on MariaDB the read lifts that limit for its own statement (SET
-// STATEMENT ... FOR) to its depth bound, and returns the whole subtree as SQLite and PostgreSQL do;
-// a lower limit set for the session or the server does not apply to it. MySQL (accepted, untested)
-// bounds the recursion by cte_max_recursion_depth (default 1000) and fails with error 3636 beyond
-// it; set maxDepth, or raise that variable, for deeper trees there.
+// The read is one statement over the closure rows of parent, as Descendants reads them, without
+// recursion, so no recursion limit of the database applies (MariaDB's max_recursive_iterations,
+// MySQL's cte_max_recursion_depth). The tree is linked in memory. A node whose closure rows lack the
+// row of its direct parent is not read.
 func (ct *Tree) TreeDescendants(ctx context.Context, parent uint, maxDepth int, tenant string, items any, opts ...ReadOption) (err error) {
 	if err := validateItems(items); err != nil {
 		return err
@@ -266,7 +266,9 @@ func (ct *Tree) TreeDescendants(ctx context.Context, parent uint, maxDepth int, 
 	if err != nil {
 		return err
 	}
-	sqlstr, args := ct.treeDescendantsSQL(p, false, parent, maxDepth, tenant)
+	tp := *p
+	tp.perNode = false
+	sqlstr, args := ct.descendantsSQL(&tp, treeRows, parent, maxDepth, tenant)
 	var entries []treeEntry
 	err = ct.scanEach(ctx, sqlstr, args, toElem, "failed to fetch tree descendants", func(elem, row reflect.Value) {
 		entries = append(entries, treeEntry{elem: elem, node: nodeOf(row)})
@@ -287,9 +289,7 @@ func (ct *Tree) TreeDescendants(ctx context.Context, parent uint, maxDepth int, 
 // TreeDescendants; PerNode and Columns are ignored. Column names of every option are validated, so
 // an unknown one returns ErrUnknownColumn.
 //
-// Note: like TreeDescendants this uses a recursive CTE, and on MariaDB lifts max_recursive_iterations
-// for its own statement, so it returns the whole subtree; on MySQL (accepted, untested) it is
-// bounded by cte_max_recursion_depth (default 1000, error 3636 beyond it).
+// Like TreeDescendants it reads the closure rows in one statement, without recursion.
 func (ct *Tree) TreeDescendantsIds(ctx context.Context, parent uint, maxDepth int, tenant string, opts ...ReadOption) (tree []*TreeNode, err error) {
 	tenant, err = validateTenant(tenant)
 	if err != nil {
@@ -299,13 +299,13 @@ func (ct *Tree) TreeDescendantsIds(ctx context.Context, parent uint, maxDepth in
 	if err != nil {
 		return nil, err
 	}
-	nodeMap := make(map[uint]*TreeNode)
-
 	if maxDepth <= 0 {
 		maxDepth = absMaxDepth
 	}
 
-	sqlstr, args := ct.treeDescendantsSQL(p, true, parent, maxDepth, tenant)
+	tp := *p
+	tp.perNode = false
+	sqlstr, args := ct.descendantsSQL(&tp, treeIDs, parent, maxDepth, tenant)
 	rows, err := ct.db.WithContext(ctx).Raw(sqlstr, args...).Rows()
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch tree descendants: %w", err)
@@ -317,6 +317,7 @@ func (ct *Tree) TreeDescendantsIds(ctx context.Context, parent uint, maxDepth in
 		}
 	}()
 
+	nodeMap := make(map[uint]*TreeNode)
 	for rows.Next() {
 		var node TreeNode
 		err := rows.Scan(&node.NodeId, &node.ParentID, &node.SortOrder)
@@ -329,26 +330,19 @@ func (ct *Tree) TreeDescendantsIds(ctx context.Context, parent uint, maxDepth in
 		return nil, fmt.Errorf("row iteration error: %w", err)
 	}
 
-	// Sort keys by (SortOrder ASC, NodeId ASC) so children are appended in order
-	// during assembly — consistent with the strategy in linkTree.
-	keys := make([]uint, 0, len(nodeMap))
-	for k := range nodeMap {
-		keys = append(keys, k)
+	// Sort the nodes by (SortOrder ASC, NodeId ASC) so children are appended in order
+	// during assembly — consistent with the strategy in linkTree. The comparison reads the nodes
+	// themselves: a lookup in nodeMap per comparison took a third of the read on large trees.
+	nodes := make([]*TreeNode, 0, len(nodeMap))
+	for _, node := range nodeMap {
+		nodes = append(nodes, node)
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		ni := nodeMap[keys[i]]
-		nj := nodeMap[keys[j]]
-		if ni.SortOrder != nj.SortOrder {
-			return ni.SortOrder < nj.SortOrder
-		}
-		return keys[i] < keys[j]
-	})
+	slices.SortFunc(nodes, compareTreeNodes)
 
-	// Compose the tree; because keys are pre-sorted, each parent's Children slice
+	// Compose the tree; because the nodes are pre-sorted, each parent's Children slice
 	// ends up in (SortOrder ASC, NodeId ASC) order without a second pass.
 	var trees []*TreeNode
-	for _, id := range keys {
-		node := nodeMap[id]
+	for _, node := range nodes {
 		if par, exists := nodeMap[node.ParentID]; exists {
 			par.Children = append(par.Children, node)
 		} else {
@@ -357,6 +351,14 @@ func (ct *Tree) TreeDescendantsIds(ctx context.Context, parent uint, maxDepth in
 	}
 
 	return trees, nil
+}
+
+// compareTreeNodes orders by SortOrder, then NodeId.
+func compareTreeNodes(a, b *TreeNode) int {
+	if c := cmp.Compare(a.SortOrder, b.SortOrder); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.NodeId, b.NodeId)
 }
 
 type TreeNode struct {
