@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+
+Measured on a tree of 500,000 tags with 1,000,000 files tagged three times each (`perf_test.go`).
+
+- **`DeleteRecurse` and `DeleteRecurseMany`** no longer scan all the tenant's
+  closure rows: deleting a deep node took 0.4 s on SQLite, 0.2 s on PostgreSQL and 3.3 s on
+  MariaDB, and now takes 1 to 2 ms.
+- **`TreeDescendants` and `TreeDescendantsIds`** no longer use a recursive query. They read the
+  subtree in one statement, as `Descendants` does, and link it in memory. On PostgreSQL a subtree of
+  37,000 nodes took about 1 s. The reads no longer depend on MariaDB's `max_recursive_iterations` or
+  MySQL's `cte_max_recursion_depth`.
+- **Filtered reads** (`Filter` without `PerNode`) of a large subtree are 4 to 5 times faster on
+  SQLite and MariaDB. This covers `Descendants`, `DescendantIds`, `TreeDescendants` and
+  `TreeDescendantsIds`.
+- **PostgreSQL: large reads no longer fall back to a generic plan.** The pgx driver reuses
+  prepared statements, and after five runs PostgreSQL may plan a statement without its values.
+  Such a plan treats the virtual root like a leaf. The reads now write node ids and depth bounds as
+  integer literals; tenants and filter values stay bound. On a Tree built on a handle in gorm's
+  `PrepareStmt` mode they stay bound, so that mode does not keep one statement per node id. A
+  `SubtreeIDs` subquery in your own query holds literals unless the Tree is in that mode: each
+  distinct list of ancestors is then a distinct statement text. `FindChild` and `GetOrAdd` keep
+  the parent id bound. Over the whole tree, `GetLeaves`
+  went from 3.8 s to 0.56 s, `SubtreeIDs` in a count from 3.1 s to 0.21 s, and `Descendants` from
+  1.6 s to 0.59 s.
+- **`GetOrAdd`** of an existing child returns without taking the tenant lock, outside a caller's
+  transaction.
+- **`BuildFromParents`** writes the closure rows about twice as fast on SQLite.
+- **SQLite: child and sibling lookups** (`FindChild`, `GetOrAdd`, `ChildCounts`, `Add` and moves with
+  a placement, `Renormalize`) name the closure table's `(ancestor_id, tenant, depth)` index, which
+  `Migrate` creates. A lookup under the virtual root took 21 ms and now takes 0.1 ms. A closure table
+  without that index fails them with "no such index": run `Migrate`.
+- **`Descendants` and `TreeDescendants`** match the result columns to the model's fields once per
+  read instead of once per row: about 3 times less memory and 15 to 20 % less time on large reads.
+
 ## v0.11.0
 
 ### Breaking changes

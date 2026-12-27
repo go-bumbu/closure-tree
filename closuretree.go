@@ -61,7 +61,8 @@ var (
 //
 // Concurrency: a Tree is safe to share across goroutines. Every structural write (Add, GetOrAdd,
 // Update, DeleteRecurse, DeleteRecurseMany, DeleteTenant, Renormalize, BuildFromParents), and
-// LockTenant, first takes a per-tenant lock, so writes within a tenant serialize and cannot corrupt
+// LockTenant, first takes a per-tenant lock (GetOrAdd outside a caller's transaction first looks
+// for the child without it, and takes it only to add one), so writes within a tenant serialize and cannot corrupt
 // the tree. This prevents the patterns that would otherwise race under the default isolation level:
 // two conflicting moves ("move A under B" and "move B under A") forming a cycle, Add racing
 // DeleteRecurse of the same parent leaving orphaned nodes or stale closure rows, and two GetOrAdd
@@ -132,9 +133,9 @@ type Tree struct {
 	metaTbl      string
 	lockTbl      string
 	tenantIdx    string // the closure table's index on tenant, as gorm names it (see closureTree)
+	ancIdx       string // the closure table's index on (ancestor_id, tenant, depth), as gorm names it
 	nodeIdx      string // the node table's index on (tenant, node_id), as gorm names it (see Node)
 	dialect      dialect
-	mysql        bool        // on dialectMariaDB: New found a MySQL server, not MariaDB (see checkVersion)
 	retry        retryPolicy // how writeTx repeats a transaction it opened itself (dialect.retryPolicy)
 	model        any         // node model retained so Migrate can AutoMigrate it
 
@@ -158,8 +159,8 @@ func New(db *gorm.DB, item any) (*Tree, error) {
 	if err != nil {
 		return nil, err
 	}
-	ct.mysql, err = ct.dialect.checkVersion(db)
-	if err != nil {
+	// The library treats MySQL as MariaDB, so it needs only the check, not which server it found.
+	if _, err = ct.dialect.checkVersion(db); err != nil {
 		return nil, err
 	}
 	return ct, nil
@@ -207,8 +208,9 @@ func newTree(db *gorm.DB, item any) (*Tree, error) {
 		relationsTbl: relTbl,
 		metaTbl:      metaTbl,
 		lockTbl:      lockTbl,
-		tenantIdx:    db.NamingStrategy.IndexName(relTbl, "Tenant"),    // gorm's call for closureTree.Tenant's index tag
-		nodeIdx:      db.NamingStrategy.IndexName(name, "tenant_node"), // gorm's call for Node's composite index
+		tenantIdx:    db.NamingStrategy.IndexName(relTbl, "Tenant"),      // gorm's call for closureTree.Tenant's index tag
+		ancIdx:       db.NamingStrategy.IndexName(relTbl, "anc_ten_dep"), // gorm's call for closureTree's composite anc_ten_dep
+		nodeIdx:      db.NamingStrategy.IndexName(name, "tenant_node"),   // gorm's call for Node's composite index
 		dialect:      d,
 		retry:        d.retryPolicy(),
 		model:        item,
@@ -617,7 +619,7 @@ func (ct *Tree) DeleteRecurse(ctx context.Context, nodeId uint, tenant string) e
 
 		// Delete the closure relationships last, after the metadata cleanup above has used them.
 		delRelSql := fmt.Sprintf(deleteRelationsQuery, ct.relationsTbl)
-		exec2 := tx.Exec(delRelSql, nodeId, tenant, nodeId, tenant, tenant)
+		exec2 := tx.Exec(delRelSql, tenant, nodeId, tenant)
 		if exec2.Error != nil {
 			return fmt.Errorf("deleteRecurse: failed to delete relations: %w", exec2.Error)
 		}
@@ -643,13 +645,14 @@ WHERE node_id IN (
   AND tenant = ?;`
 
 // deleteRelationsQuery deletes the closure rows of the subtree of a node. Table argument: closure
-// table. Placeholders: (node id, tenant, node id, tenant, tenant). The subtree is read in a derived
-// table, as in deleteNodesRec.
+// table. Placeholders: (tenant, node id, tenant). The subtree is read in a derived table, as in
+// deleteNodesRec.
+//
+// It deletes the rows whose descendant is in the subtree. That includes every row whose ancestor is
+// in the subtree, since the descendant of such a row lies below that ancestor, so no second
+// condition on ancestor_id is needed. Such a condition, joined with OR, made SQLite scan every
+// closure row of the tenant (0.4 s for one leaf of a tree of 500,000 nodes, against 0.1 ms without
+// it): each branch alone uses an index, the OR of the two does not.
 const deleteRelationsQuery = `DELETE FROM %[1]s
-WHERE (
-      descendant_id IN (SELECT descendant_id FROM (
-          SELECT descendant_id FROM %[1]s WHERE ancestor_id = ? AND tenant = ?) AS descendants)
-   OR ancestor_id  IN (SELECT descendant_id FROM (
-          SELECT descendant_id FROM %[1]s WHERE ancestor_id = ? AND tenant = ?) AS descendants2)
-  )
-  AND tenant = ?;`
+WHERE tenant = ? AND descendant_id IN (SELECT descendant_id FROM (
+    SELECT descendant_id FROM %[1]s WHERE ancestor_id = ? AND tenant = ?) AS descendants);`

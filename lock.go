@@ -20,7 +20,8 @@ var savepointRollbackTimeout = 30 * time.Second
 // writeTx runs fn inside a transaction that first takes the per-tenant lock, so structural writes
 // for a tenant serialize instead of racing on the lock-free guards in Add/Update/moveInTx. Every
 // mutating operation (Add, GetOrAdd, Update, DeleteRecurse, DeleteRecurseMany, DeleteTenant,
-// Renormalize, BuildFromParents) and LockTenant go through here. The dialect-specific lock
+// Renormalize, BuildFromParents) and LockTenant go through here; GetOrAdd outside a caller's
+// transaction first looks for the child without it and comes here only when none matches. The dialect-specific lock
 // acquisition lives in dialect.lockTenant; see the concurrency note on Tree.
 // The transaction it opens itself uses dialect.txOptions (READ COMMITTED on PostgreSQL and MariaDB)
 // and is repeated by the Tree's retry policy (ct.retry: on MariaDB after a deadlock, see

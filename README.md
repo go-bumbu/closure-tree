@@ -68,6 +68,13 @@ CREATE INDEX CONCURRENTLY idx_closure_tree_rel_tags_tenant ON closure_tree_rel_t
 A concurrent build that fails leaves an invalid index of that name, which `Migrate` takes as
 present: drop it and build it again.
 
+On SQLite the lookups of the children of a node (`FindChild`, `GetOrAdd`, `ChildCounts`, `Add` and
+moves that place a node among its siblings, `Renormalize`) name the closure table's index
+`idx_closure_tree_rel_<node table>_anc_ten_dep` on `(ancestor_id, tenant, depth)`, which `Migrate`
+creates. SQLite has no statistics by default and would otherwise scan the whole subtree of the node.
+A closure table without that index, one you created yourself or never migrated, fails these calls
+with "no such index": run `Migrate`.
+
 A model must not declare its own field mapped to a column of the embedded `Node`: `node_id`,
 `parent_id`, `tenant` or `sort_order` (for example a `Tenant string` field of its own, which would
 take the tenant column from `Node.Tenant`, so `Add` would store its value instead of the tenant of
@@ -152,6 +159,17 @@ if err != nil {
   `node_id`, for a relation with more than one join column on a side, and for a model that embeds
   `Leaf` but has no tenant column.
 * For ordering, paging or counting, use `SubtreeIDs`.
+* The join table is yours, and gorm gives it only a primary key on (leaf, node). The lookup goes
+  from the nodes to the leaves, so give the join table an index on (node column, leaf column), in
+  that order. On SQLite such an index covers the lookup and halves the read: with 1,000,000 files
+  tagged three times each from 500,000 tags, the files under a root tag took 1.4 s instead of 2.8 s
+  with an index on the node column alone. On MariaDB an index on the node column alone already
+  covers it, because InnoDB stores the primary key in every index. PostgreSQL reads a large
+  subtree's rows with a hash join, with or without the index.
+
+```sql
+CREATE INDEX idx_books_tags_tag ON books_tags (tag_node_id, book_id);
+```
 
 
 ### Get-or-create for derived data
@@ -213,10 +231,20 @@ var out Tag
 found, err := tree.FindChild(ctx, parentID, "user1", Tag{Name: "b"}, []string{"Name"}, &out)
 ```
 
-`GetOrAdd` runs the find and the add in a single transaction under the tenant lock, so a node is
-never left half created and two callers creating the same brand-new child are serialized: the
-first creates it, the second finds it and gets `created = false`, so no duplicate is produced.
-A new node is placed first among its siblings; pass `ct.PlaceLast()` to append it last.
+`GetOrAdd` first looks for the child without a lock, unless the Tree is bound to a transaction
+(`WithTx`); a child that exists is returned at once, so the common case, a tag that is already
+there, does not wait for the tenant's writers. When no child matches, it runs the find again and
+the add in a single transaction under the tenant lock, so a node is never left half created and two
+callers creating the same brand-new child are serialized: the first creates it, the second finds it
+and gets `created = false`, so no duplicate is produced. A new node is placed first among its
+siblings; pass `ct.PlaceLast()` to append it last.
+
+On PostgreSQL, give the node table an index on the tenant and the match columns, for
+example `CREATE INDEX idx_tags_name ON tags (tenant, name)`. Without it PostgreSQL may scan every
+node of the tenant for a match at the root level, because it cannot tell from its statistics how
+few children the root has: 10.6 ms instead of 0.05 ms on a tree of 500,000 tags. SQLite reads the
+parent's children first, and MariaDB found the root's children itself (0.3 ms), so they did not
+need it in that test.
 
 ### Narrowing reads
 
@@ -763,9 +791,8 @@ Every read below except `IsDescendant` and `IsChildOf` takes trailing `opts ...R
 * `TreeDescendants(ctx, parent, maxDepth, tenant, items, opts ...ReadOption)` — Nested tree via `Children []*T` field
 * `TreeDescendantsIds(ctx, parent, maxDepth, tenant, opts ...ReadOption) ([]*TreeNode, error)` — Nested `TreeNode` structs
 
-  Both use a recursive CTE. MariaDB stops one after `max_recursive_iterations` steps (default 1000)
-  with only a warning, so on MariaDB these reads lift that limit for their own statement (`SET
-  STATEMENT ... FOR`) and return the whole subtree; a lower limit you set does not apply to them.
+  Both read the closure rows of the subtree in one statement, as `Descendants` does, and link the
+  tree in memory; they use no recursive query, so no recursion limit of the database applies.
 * `Ancestors(ctx, nodeID, tenant, items, opts ...ReadOption) error` — Ancestors of a node, root first, into `[]T` or `[]*T`
 * `AncestorIDs(ctx, nodeID, tenant, opts ...ReadOption) ([]uint, error)` — Same, IDs only
 * `ChildCounts(ctx, ids, tenant, opts ...ReadOption) (map[uint]int64, error)` — Number of direct children per id; ids without counted children are absent

@@ -75,7 +75,7 @@ func (ct *Tree) DeleteRecurseMany(ctx context.Context, ids []uint, tenant string
 				return fmt.Errorf("deleteRecurseMany: failed to clean metadata: %w", err)
 			}
 			if err := tx.Exec(fmt.Sprintf(deleteRelationsQueryMany, ct.relationsTbl),
-				chunk, tenant, chunk, tenant, tenant).Error; err != nil {
+				tenant, chunk, tenant).Error; err != nil {
 				return fmt.Errorf("deleteRecurseMany: failed to delete relations: %w", err)
 			}
 		}
@@ -101,15 +101,10 @@ WHERE node_id IN (
   AND tenant = ?;`
 
 // deleteRelationsQueryMany is deleteRelationsQuery for the subtrees of several nodes. Placeholders:
-// (node ids, tenant, node ids, tenant, tenant).
+// (tenant, node ids, tenant).
 const deleteRelationsQueryMany = `DELETE FROM %[1]s
-WHERE (
-      descendant_id IN (SELECT descendant_id FROM (
-          SELECT descendant_id FROM %[1]s WHERE ancestor_id IN ? AND tenant = ?) AS descendants)
-   OR ancestor_id  IN (SELECT descendant_id FROM (
-          SELECT descendant_id FROM %[1]s WHERE ancestor_id IN ? AND tenant = ?) AS descendants2)
-  )
-  AND tenant = ?;`
+WHERE tenant = ? AND descendant_id IN (SELECT descendant_id FROM (
+    SELECT descendant_id FROM %[1]s WHERE ancestor_id IN ? AND tenant = ?) AS descendants);`
 
 // tenantDeleteSQL returns the statement that deletes all rows of a tenant from tbl, one of the
 // Tree's tables. Placeholder: (tenant). On MariaDB the closure table's statement forces its tenant

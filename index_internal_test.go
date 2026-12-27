@@ -439,3 +439,94 @@ func TestSortOrderUpdateForcesIndexOnMariaDB(t *testing.T) {
 		})
 	}
 }
+
+// On SQLite the lookups of the children of a node read the closure table's (ancestor_id, tenant,
+// depth) index, named ct.ancIdx after gorm's naming of the composite index: without the hint,
+// SQLite reads the unique index, which covers the statement, and scans every descendant of the
+// node, for the virtual root every node of the tenant.
+func TestChildLookupsUseTheAncestorIndexOnSQLite(t *testing.T) {
+	for _, db := range testdbs.DBs() {
+		t.Run(db.DbType(), func(t *testing.T) {
+			ct := newDBInternalTree(t, db, txSample{})
+			if want := "idx_" + ct.relationsTbl + "_anc_ten_dep"; ct.ancIdx != want {
+				t.Errorf("want the index name %s, got %s", want, ct.ancIdx)
+			}
+			idxs, err := ct.db.Migrator().GetIndexes(ct.relationsTbl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cols []string
+			for _, idx := range idxs {
+				if idx.Name() == ct.ancIdx {
+					cols = idx.Columns()
+				}
+			}
+			// gorm's PostgreSQL migrator lists the columns in table order, not index order
+			slices.Sort(cols)
+			if want := []string{"ancestor_id", "depth", "tenant"}; !reflect.DeepEqual(cols, want) {
+				t.Fatalf("want the index %s on %v, got %v", ct.ancIdx, want, cols)
+			}
+			if !strings.HasPrefix(db.DbType(), "Sqlite") {
+				if hint := ct.childIndexHint(); hint != "" {
+					t.Errorf("want no hint outside SQLite, got %q", hint)
+				}
+				return
+			}
+			ctx := context.Background()
+			for _, name := range []string{"a", "b"} {
+				if err := ct.Add(ctx, &txSample{Name: name}, nil, nil, "t"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sqlstr, args := ct.findChildSQL(ct.plainPlan(), 0, "t", `"nodes"."name" = ?`, []any{"a"})
+			var plan []struct{ Detail string }
+			if err := ct.db.Raw("EXPLAIN QUERY PLAN "+sqlstr, args...).Scan(&plan).Error; err != nil {
+				t.Fatal(err)
+			}
+			var details []string
+			for _, p := range plan {
+				details = append(details, p.Detail)
+			}
+			if !strings.Contains(strings.Join(details, "\n"), "USING INDEX "+ct.ancIdx+" ") {
+				t.Errorf("want the child lookup to use %s, got the plan %v", ct.ancIdx, details)
+			}
+			var out txSample
+			found, err := ct.FindChild(ctx, 0, "t", &txSample{Name: "a"}, []string{"Name"}, &out)
+			if err != nil || !found || out.Name != "a" {
+				t.Errorf("FindChild: want a, got %+v, found %v, err %v", out, found, err)
+			}
+		})
+	}
+}
+
+// On PostgreSQL the reads write the node id and the depth bound as literals, so that PostgreSQL
+// plans for them and never runs a generic plan; with gorm's PrepareStmt mode, and on the other
+// databases, they stay bound.
+func TestReadIDsAsLiteralsOnPostgres(t *testing.T) {
+	for _, db := range testdbs.DBs() {
+		t.Run(db.DbType(), func(t *testing.T) {
+			ct := newDBInternalTree(t, db, txSample{})
+			ctx := context.Background()
+			if err := ct.Add(ctx, &txSample{Name: "a"}, nil, nil, "t"); err != nil {
+				t.Fatal(err)
+			}
+			sqlstr, args := ct.descendantsSQL(ct.plainPlan(), descIDs, 7654321, 3, "t")
+			literal := strings.Contains(sqlstr, "ct.ancestor_id = 7654321") && slices.Equal(args, []any{"t"})
+			if want := ct.dialect == dialectPostgres; literal != want {
+				t.Errorf("want literals %v, got %v: %s %v", want, literal, sqlstr, args)
+			}
+			prepared := *ct
+			prepared.db = ct.db.Session(&gorm.Session{PrepareStmt: true})
+			if sqlstr, _ := prepared.descendantsSQL(prepared.plainPlan(), descIDs, 7654321, 3, "t"); strings.Contains(sqlstr, "7654321") {
+				t.Errorf("PrepareStmt: want the id bound, got %s", sqlstr)
+			}
+			// the read still returns the node, also through the prepared statements
+			for _, tree := range []*Tree{ct, &prepared} {
+				ids, err := tree.DescendantIds(ctx, 0, 0, "t")
+				if err != nil || len(ids) != 1 {
+					t.Errorf("DescendantIds: want one id, got %v, %v", ids, err)
+				}
+			}
+		})
+	}
+}

@@ -112,10 +112,13 @@ func (ct *Tree) FindChild(ctx context.Context, parentID uint, tenant string, mat
 // Tree): the model's gorm hooks run once per attempt, and a hook that writes through a pointer,
 // slice or map field changes what item points to, in failed attempts too.
 //
-// Atomicity: the find and the add run in a single transaction that first takes the tree's
+// Atomicity: on a Tree not bound to a transaction, GetOrAdd first looks for the child with a plain
+// read; a child that exists is returned from it, without a transaction and without the tenant lock.
+// When none is found, the find and the add run in a single transaction that first takes the tree's
 // per-tenant write lock, so two callers racing to create the same brand-new child are serialized —
-// the first creates it and the second finds it (created=false), leaving no duplicate siblings. See
-// the concurrency note on Tree.
+// the first creates it and the second finds it (created=false), leaving no duplicate siblings. On a
+// Tree bound to a transaction (WithTx) both run under the lock, in a savepoint. See the concurrency
+// note on Tree.
 func (ct *Tree) GetOrAdd(ctx context.Context, item any, parentID uint, tenant string, matchFields []string, opts ...AddOption) (created bool, err error) {
 	cfg := newAddConfig(opts)
 	if err = checkItem(item); err != nil {
@@ -134,6 +137,24 @@ func (ct *Tree) GetOrAdd(ctx context.Context, item any, parentID uint, tenant st
 	var reflectItem any
 	var t reflect.Type
 	var itemIsPointer bool
+	if !ct.inTransaction() {
+		// Most calls find the child, as when the tags of many files are looked up by name. Look for
+		// it first with a plain read: a found child needs no transaction and no tenant lock, so it
+		// costs one statement instead of a write transaction, whose commit SQLite syncs to disk, and
+		// it does not wait for the tenant's writers. A child that is not found is looked for again
+		// under the lock below, before it is added.
+		reflectItem, t, itemIsPointer = stripNodeCopy(item)
+		found, ferr := ct.findChildInTx(ct.db.WithContext(ctx), ct.plainPlan(), parentID, tenant, whereSQL, whereArgs, reflectItem)
+		if ferr != nil {
+			return false, ferr
+		}
+		if found {
+			if itemIsPointer {
+				reflect.ValueOf(item).Elem().Set(reflect.ValueOf(reflectItem).Elem())
+			}
+			return false, nil
+		}
+	}
 	err = ct.writeTx(ctx, tenant, func(tx *gorm.DB) error {
 		// A fresh copy per attempt, as in Add.
 		reflectItem, t, itemIsPointer = stripNodeCopy(item)

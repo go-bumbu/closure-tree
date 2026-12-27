@@ -2,7 +2,10 @@ package closuretree
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
+
+	"gorm.io/gorm"
 )
 
 // sqlBuf collects SQL text and its bound arguments in the order they appear.
@@ -14,6 +17,62 @@ type sqlBuf struct {
 func (s *sqlBuf) add(sql string, args ...any) {
 	s.b.WriteString(sql)
 	s.args = append(s.args, args...)
+}
+
+// intArg returns the SQL for the integer v: a placeholder and v as its argument, or, on PostgreSQL,
+// the literal itself and no argument. Use it for the node ids and depth bounds that decide how
+// many closure rows a statement reads. The pgx driver behind gorm prepares each statement once per
+// connection and runs it again with new arguments, and after five runs PostgreSQL may switch to a
+// generic plan, made without the values. Such a plan cannot tell the virtual root, the ancestor of
+// every node, from a leaf: a read of all 500,000 nodes of a tree ran in 4.5 s instead of 0.35 s.
+// A literal makes PostgreSQL plan for the value. An integer literal needs no quoting, so this is
+// safe for any value. With gorm's PrepareStmt mode on the Tree's handle, which keeps one prepared
+// statement per SQL text, the values stay bound, so that the number of statements the Tree runs
+// does not grow with the number of node ids. The check sees only the Tree's handle: a SubtreeIDs
+// subquery embedded in a caller's query in that mode still holds literals (see SubtreeIDs).
+func (ct *Tree) intArg(v int64) (string, []any) {
+	if !ct.literalInts() {
+		return "?", []any{v}
+	}
+	return strconv.FormatInt(v, 10), nil
+}
+
+// literalInts reports whether intArg writes literals.
+func (ct *Tree) literalInts() bool {
+	if ct.dialect != dialectPostgres || ct.db.PrepareStmt {
+		return false
+	}
+	switch ct.db.Statement.ConnPool.(type) {
+	case *gorm.PreparedStmtDB, *gorm.PreparedStmtTX:
+		return false
+	}
+	return true
+}
+
+// idArg is intArg for a node id.
+func (ct *Tree) idArg(id uint) (string, []any) {
+	if !ct.literalInts() {
+		return "?", []any{id}
+	}
+	return strconv.FormatUint(uint64(id), 10), nil
+}
+
+// idsArg returns the SQL for an IN list of node ids, to follow "IN ": a placeholder that gorm
+// expands, or, where intArg writes literals, the literal list in parentheses.
+func (ct *Tree) idsArg(ids []uint) (string, []any) {
+	if !ct.literalInts() || len(ids) == 0 {
+		return "?", []any{ids}
+	}
+	var b strings.Builder
+	b.WriteByte('(')
+	for i, id := range ids {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.FormatUint(uint64(id), 10))
+	}
+	b.WriteByte(')')
+	return b.String(), nil
 }
 
 // quoteCol returns alias.column quoted with the dialect's quoting.
@@ -109,11 +168,14 @@ func (ct *Tree) findChildSQL(p *readPlan, parentID uint, tenant, whereSQL string
 	var s sqlBuf
 	s.add("SELECT " + ct.selectList("nodes", p.columns) + ", child_rel.ancestor_id AS parent_id\n")
 	s.add("FROM " + ct.nodesTbl + " AS nodes\n")
-	s.add("JOIN " + ct.relationsTbl + " AS child_rel\n")
+	s.add("JOIN " + ct.relationsTbl + " AS child_rel" + ct.childIndexHint() + "\n")
 	s.add("  ON child_rel.descendant_id = nodes.node_id\n")
 	s.add("  AND child_rel.depth = 1\n")
 	s.add("  AND child_rel.tenant = nodes.tenant\n")
-	s.add("WHERE child_rel.ancestor_id = ? AND nodes.tenant = ?", parentID, tenant)
+	// The parent stays bound, unlike in the subtree reads: a child lookup reads few rows for any
+	// parent, and an import calls GetOrAdd under many parents, where a literal would make pgx
+	// prepare a new statement for nearly every call.
+	s.add("WHERE child_rel.ancestor_id = ? AND child_rel.tenant = ? AND nodes.tenant = ?", parentID, tenant, tenant)
 	s.add(" AND "+whereSQL, whereArgs...)
 	if filter, fargs := ct.matchSQL("nodes", p.conds); filter != "" {
 		s.add(" AND "+filter, fargs...)
@@ -122,115 +184,119 @@ func (ct *Tree) findChildSQL(p *readPlan, parentID uint, tenant, whereSQL string
 	return s.b.String(), s.args
 }
 
-// descendantsSQL selects the descendants of parent down to maxDepth levels, ordered by depth, then
-// sort_order and node id. With idsOnly it selects only node_id; otherwise the plan's columns and,
-// last, the parent computed from the closure rows.
-func (ct *Tree) descendantsSQL(p *readPlan, idsOnly bool, parent uint, maxDepth int, tenant string) (string, []any) {
+// descMode says what descendantsSQL selects.
+type descMode uint8
+
+const (
+	descIDs  descMode = iota // node_id, ordered
+	descRows                 // the plan's columns and, last, the parent, ordered
+	treeRows                 // as descRows, unordered, and only nodes that have a parent row
+	treeIDs                  // node_id, parent and sort_order, unordered, as treeRows
+)
+
+// descendantsSQL selects the descendants of parent down to maxDepth levels. descIDs and descRows
+// order them by depth, then sort_order and node id; the tree modes leave the order to the caller,
+// which sorts the siblings itself. The parent is computed from the closure row at depth 1. The tree
+// modes join it, so a node without one is not read, as a walk down the depth-1 rows would not reach
+// it; descRows reads such a node with parent 0.
+func (ct *Tree) descendantsSQL(p *readPlan, mode descMode, parent uint, maxDepth int, tenant string) (string, []any) {
 	var s sqlBuf
-	if idsOnly {
+	switch mode {
+	case descIDs:
 		s.add("SELECT nodes.node_id\n")
-	} else {
+	case treeIDs:
+		s.add("SELECT nodes.node_id, parent_rel.ancestor_id, nodes.sort_order\n")
+	default:
 		s.add("SELECT " + ct.selectList("nodes", p.columns) + ", parent_rel.ancestor_id AS parent_id\n")
 	}
 	s.add("FROM " + ct.nodesTbl + " AS nodes\n")
 	s.add("JOIN " + ct.relationsTbl + " AS ct ON ct.descendant_id = nodes.node_id AND ct.tenant = nodes.tenant\n")
-	if !idsOnly {
-		s.add("LEFT JOIN " + ct.relationsTbl + " AS parent_rel\n")
+	if mode != descIDs {
+		join := "JOIN "
+		if mode == descRows {
+			join = "LEFT JOIN "
+		}
+		s.add(join + ct.relationsTbl + " AS parent_rel\n")
 		s.add("  ON parent_rel.descendant_id = nodes.node_id\n")
 		s.add("  AND parent_rel.depth = 1\n")
 		s.add("  AND parent_rel.tenant = nodes.tenant\n")
 	}
-	s.add("WHERE ct.ancestor_id = ? AND ct.depth > 0 AND ct.depth <= ? AND nodes.tenant = ?", parent, maxDepth, tenant)
+	pSQL, pArgs := ct.idArg(parent)
+	dSQL, dArgs := ct.intArg(int64(maxDepth))
+	s.add("WHERE ct.ancestor_id = "+pSQL, pArgs...)
+	s.add(" AND ct.depth > 0 AND ct.depth <= "+dSQL, dArgs...)
+	s.add(" AND nodes.tenant = ?", tenant)
 	if len(p.conds) > 0 {
 		if p.perNode {
 			filter, fargs := ct.matchSQL("nodes", p.conds)
 			s.add("\n  AND "+filter, fargs...)
 		} else {
-			// prune: reject a node when any node on the path from the requested parent down to it,
-			// both ends included, does not match. Those are the candidate's own ancestors at a
-			// distance of at most ct.depth, its distance to the requested parent. The virtual root
-			// has no node row, so the join drops it and it always passes.
-			notMatch, nargs := ct.notMatchSQL("mid", p.conds)
-			s.add("\n  AND NOT EXISTS (\n")
-			s.add("    SELECT 1\n")
-			s.add("    FROM " + ct.relationsTbl + " AS path\n")
-			s.add("    JOIN " + ct.nodesTbl + " AS mid ON mid.node_id = path.ancestor_id AND mid.tenant = path.tenant\n")
-			s.add("    WHERE path.descendant_id = nodes.node_id AND path.tenant = nodes.tenant\n")
-			s.add("      AND path.depth <= ct.depth\n")
-			s.add("      AND "+notMatch+"\n  )", nargs...)
+			ct.pruneSQL(&s, p, parent, tenant)
 		}
 	}
-	s.add("\nORDER BY ct.depth, nodes.sort_order ASC, nodes.node_id ASC;")
-	return s.b.String(), s.args
-}
-
-// treeDescendantsSQL walks the subtree under parent with a recursive query, one level per step,
-// down to maxDepth levels. Each row carries its direct parent as ancestor_id. With idsOnly the
-// query selects node_id, ancestor_id and sort_order; otherwise every column of the recursive query
-// and, last, ancestor_id again as parent_id, so gorm fills Node.ParentId. The parent is not named
-// parent_id inside the recursive query because a leftover physical parent_id column would make
-// that a duplicate column name, which MariaDB rejects there; in the final select a duplicate is
-// allowed and the later column wins when gorm scans. The level counter is cte_depth, not depth, so
-// it cannot shadow a depth column of the model.
-func (ct *Tree) treeDescendantsSQL(p *readPlan, idsOnly bool, parent uint, maxDepth int, tenant string) (string, []any) {
-	cols := "nodes.node_id,\n\t\tnodes.sort_order"
-	if !idsOnly {
-		cols = ct.selectList("nodes", p.columns)
-	}
-	var s sqlBuf
-	if ct.dialect == dialectMariaDB && !ct.mysql {
-		// MariaDB stops a recursive query after max_recursive_iterations steps (default 1000) with
-		// only a warning, so a deeper subtree would come back cut without an error. Lift the limit
-		// for this statement to the read's own bound: maxDepth levels need fewer steps than that.
-		s.add(fmt.Sprintf("SET STATEMENT max_recursive_iterations = %d FOR\n", maxDepth))
-	}
-	s.add("WITH RECURSIVE Tree AS (\n")
-	s.add("\t-- Base case: Start with direct children of the parent node\n")
-	s.add("\tSELECT\n\t\t" + cols + ",\n")
-	s.add("\t\tct.ancestor_id AS ancestor_id,\n")
-	s.add("\t\t1 AS cte_depth\n")
-	s.add("\tFROM " + ct.nodesTbl + " AS nodes\n")
-	s.add("\tJOIN " + ct.relationsTbl + " AS ct ON ct.descendant_id = nodes.node_id AND ct.tenant = nodes.tenant\n")
-	s.add("\tWHERE ct.ancestor_id = ? AND ct.depth = 1 AND nodes.tenant = ? AND ct.tenant = ?", parent, tenant, tenant)
-	filter, fargs := ct.matchSQL("nodes", p.conds)
-	if filter != "" {
-		s.add(" AND "+filter, fargs...)
-		if parent != 0 {
-			// the requested parent must match too; the virtual root has no row and always matches
-			reqMatch, rargs := ct.matchSQL("req", p.conds)
-			s.add("\n\t\tAND EXISTS (\n")
-			s.add("\t\t\tSELECT 1 FROM " + ct.nodesTbl + " AS req\n")
-			s.add("\t\t\tWHERE req.node_id = ? AND req.tenant = ?", parent, tenant)
-			s.add(" AND "+reqMatch+"\n\t\t)", rargs...)
-		}
-	}
-	s.add("\n\n\tUNION ALL\n\n")
-	s.add("\t-- Recursive case: get immediate children (depth = 1 in closure table) of nodes in Tree\n")
-	s.add("\tSELECT\n\t\t" + cols + ",\n")
-	s.add("\t\tt.node_id AS ancestor_id,\n")
-	s.add("\t\tt.cte_depth + 1 AS cte_depth\n")
-	join := ct.orderedJoin()
-	s.add("\tFROM Tree AS t\n")
-	s.add("\t"+join+" "+ct.relationsTbl+" AS ct ON ct.ancestor_id = t.node_id AND ct.depth = 1 AND ct.tenant = ?\n", tenant)
-	s.add("\t" + join + " " + ct.nodesTbl + " AS nodes ON nodes.node_id = ct.descendant_id\n")
-	s.add("\tWHERE nodes.tenant = ? AND t.cte_depth < ?", tenant, maxDepth)
-	if filter != "" {
-		s.add(" AND "+filter, fargs...)
-	}
-	s.add("\n\t)\n")
-	if idsOnly {
-		s.add("\tSELECT Tree.node_id, Tree.ancestor_id, Tree.sort_order FROM Tree ORDER BY cte_depth;")
-	} else {
-		s.add("\tSELECT Tree.*, Tree.ancestor_id AS parent_id FROM Tree ORDER BY cte_depth;")
+	if mode == descIDs || mode == descRows {
+		s.add("\nORDER BY ct.depth, nodes.sort_order ASC, nodes.node_id ASC")
 	}
 	return s.b.String(), s.args
 }
 
-// orderedJoin returns the inner join keyword that keeps the tables in their written order. The
-// recursive step of a tree read must go from the working table to its closure rows to the nodes;
-// that is the only sensible order. On tables without statistics SQLite and MariaDB otherwise may
-// reorder it and scan every node of the tenant per step. SQLite keeps the order of a CROSS JOIN,
-// MariaDB that of a STRAIGHT_JOIN; PostgreSQL plans this step well with a plain JOIN.
+// pruneSQL adds to s the condition of a read without PerNode over the subtree of parent: a node
+// is rejected when any node on the path from parent down to it, both ends included, does not
+// match. Such a node, a blocker, is a node of the subtree of parent, parent included, that does not
+// match; the rejected nodes are the subtree of each blocker. The virtual root has no node row, so
+// it is never a blocker. The outer query reads the candidate as nodes.
+//
+// The blockers of a filter that most nodes match are few, so the condition reads the subtree once
+// to find them, and then only their subtrees. An earlier form walked the ancestors of each
+// candidate, several closure rows and node rows per candidate, which made a filtered read of a
+// large subtree four to six times slower than the unfiltered one on SQLite and MariaDB. Each
+// database gets the form it plans well. SQLite runs NOT IN with an uncorrelated subquery once, and
+// keeps its join order with CROSS JOIN: without it, on tables without statistics, it scans the
+// tenant's closure rows. PostgreSQL gets NOT EXISTS, which it plans as an anti-join: a NOT IN with a
+// subquery is a hashed subplan only while the planner expects it to fit in work_mem, and is
+// otherwise run once per candidate. MariaDB plans the NOT EXISTS form as well as the NOT IN form.
+func (ct *Tree) pruneSQL(s *sqlBuf, p *readPlan, parent uint, tenant string) {
+	notMatch, nargs := ct.notMatchSQL("b", p.conds)
+	if ct.dialect == dialectSQLite {
+		s.add("\n  AND nodes.node_id NOT IN (\n")
+		s.add("    SELECT bd.descendant_id\n")
+		s.add("    FROM " + ct.relationsTbl + " AS bc\n")
+		s.add("    CROSS JOIN " + ct.nodesTbl + " AS b ON b.node_id = bc.descendant_id AND b.tenant = bc.tenant\n")
+		s.add("    CROSS JOIN " + ct.relationsTbl + " AS bd ON bd.ancestor_id = b.node_id AND bd.tenant = b.tenant\n")
+		s.add("    WHERE bc.ancestor_id = ? AND bc.tenant = ?\n", parent, tenant)
+		s.add("      AND "+notMatch+"\n  )", nargs...)
+		return
+	}
+	s.add("\n  AND NOT EXISTS (\n")
+	s.add("    SELECT 1\n")
+	s.add("    FROM " + ct.relationsTbl + " AS bd\n")
+	s.add("    JOIN " + ct.nodesTbl + " AS b ON b.node_id = bd.ancestor_id AND b.tenant = bd.tenant\n")
+	pSQL, pArgs := ct.idArg(parent)
+	s.add("    JOIN "+ct.relationsTbl+" AS bc ON bc.descendant_id = b.node_id AND bc.tenant = b.tenant AND bc.ancestor_id = "+pSQL+"\n", pArgs...)
+	s.add("    WHERE bd.descendant_id = nodes.node_id AND bd.tenant = nodes.tenant\n")
+	s.add("      AND "+notMatch+"\n  )", nargs...)
+}
+
+// childIndexHint returns, on SQLite, the hint " INDEXED BY <index>" for an alias of the closure
+// table that looks up the children of given nodes (ancestor_id = ?, depth = 1): it makes SQLite
+// read the closure table's (ancestor_id, tenant, depth) index. Without statistics SQLite reads the
+// unique (ancestor_id, descendant_id, tenant, depth) index instead, because it covers the
+// statement, and then scans every descendant of the node to find the few at depth 1: for the
+// virtual root, every node of the tenant (21 ms per statement on a tree of 500,000 nodes, against
+// 0.1 ms with the hint). A closure table without that index, one Migrate has not migrated, fails
+// the statement with "no such index". The other databases get no hint.
+func (ct *Tree) childIndexHint() string {
+	if ct.dialect == dialectSQLite {
+		return " INDEXED BY " + ct.ancIdx
+	}
+	return ""
+}
+
+// orderedJoin returns the inner join keyword that keeps the tables in their written order, for a
+// statement whose sensible order is the written one, as from the closure rows of a list of ids to
+// their nodes. On tables without statistics SQLite and MariaDB otherwise may reorder it and scan
+// every node of the tenant. SQLite keeps the order of a CROSS JOIN, MariaDB that of a STRAIGHT_JOIN;
+// PostgreSQL plans these statements well with a plain JOIN.
 func (ct *Tree) orderedJoin() string {
 	switch ct.dialect {
 	case dialectSQLite:
@@ -286,7 +352,7 @@ func (ct *Tree) ancestorsSQL(p *readPlan, idsOnly bool, nodeID uint, tenant stri
 func (ct *Tree) childCountsSQL(p *readPlan, ids []uint, tenant string) (string, []any) {
 	var s sqlBuf
 	s.add("SELECT r.ancestor_id, COUNT(*)\n")
-	s.add("FROM " + ct.relationsTbl + " AS r\n")
+	s.add("FROM " + ct.relationsTbl + " AS r" + ct.childIndexHint() + "\n")
 	filter, fargs := ct.matchSQL("child", p.conds)
 	if filter != "" {
 		s.add(ct.orderedJoin() + " " + ct.nodesTbl + " AS child ON child.node_id = r.descendant_id AND child.tenant = r.tenant\n")
@@ -303,7 +369,7 @@ func (ct *Tree) childCountsSQL(p *readPlan, ids []uint, tenant string) (string, 
 // within the depth range. ancestors is a []uint (bound as a list) or a *gorm.DB (rendered by gorm as
 // a subquery). With conditions and PerNode each candidate must match; with conditions and without
 // PerNode a candidate is rejected when any node on the path from the requested ancestor down to it,
-// both ends included, does not match (the same check as descendantsSQL, with r as the outer alias).
+// both ends included, does not match (the rule of descendantsSQL, with r as the outer alias).
 // Without conditions only the closure table is read.
 func (ct *Tree) subtreeSQL(p *readPlan, tenant string, ancestors any, depth depthRange) (string, []any) {
 	var s sqlBuf
@@ -313,13 +379,18 @@ func (ct *Tree) subtreeSQL(p *readPlan, tenant string, ancestors any, depth dept
 	if filter != "" && p.perNode {
 		s.add(ct.orderedJoin() + " " + ct.nodesTbl + " AS n ON n.node_id = r.descendant_id AND n.tenant = r.tenant\n")
 	}
-	in := "r.ancestor_id IN ?"
-	if _, isList := ancestors.([]uint); !isList {
-		in = "r.ancestor_id IN (?)"
+	ancSQL, ancArgs := "(?)", []any{ancestors}
+	if ids, isList := ancestors.([]uint); isList {
+		ancSQL, ancArgs = ct.idsArg(ids)
 	}
-	s.add("WHERE r.tenant = ? AND "+in+" AND r.depth >= ?", tenant, ancestors, depth.min)
+	in := "r.ancestor_id IN " + ancSQL
+	s.add("WHERE r.tenant = ? AND ", tenant)
+	s.add(in, ancArgs...)
+	minSQL, minArgs := ct.intArg(int64(depth.min))
+	s.add(" AND r.depth >= "+minSQL, minArgs...)
 	if depth.max >= 0 {
-		s.add(" AND r.depth <= ?", depth.max)
+		maxSQL, maxArgs := ct.intArg(int64(depth.max))
+		s.add(" AND r.depth <= "+maxSQL, maxArgs...)
 	}
 	if filter == "" {
 		return s.b.String(), s.args
@@ -328,13 +399,20 @@ func (ct *Tree) subtreeSQL(p *readPlan, tenant string, ancestors any, depth dept
 		s.add("\n  AND "+filter, fargs...)
 		return s.b.String(), s.args
 	}
-	notMatch, nargs := ct.notMatchSQL("mid", p.conds)
+	// The check walks the candidate's own ancestors: a node that does not match on that path lies
+	// below the requested ancestor when its distance to the candidate is at most r.depth. Two
+	// faster-looking forms measured far slower here, on a tree of 500,000 nodes: a join to the
+	// subtree of the correlated r.ancestor_id, as pruneSQL has with its one parent, made PostgreSQL
+	// read that subtree per candidate (more than 30 minutes under the virtual root), and on SQLite an
+	// uncorrelated NOT IN of (ancestor, blocked node) pairs, embedded in the caller's query, took 390 s
+	// for one level-1 subtree, against 1.7 s for this form.
+	notMatch, nargs := ct.notMatchSQL("b", p.conds)
 	s.add("\n  AND NOT EXISTS (\n")
 	s.add("    SELECT 1\n")
-	s.add("    FROM " + ct.relationsTbl + " AS path\n")
-	s.add("    JOIN " + ct.nodesTbl + " AS mid ON mid.node_id = path.ancestor_id AND mid.tenant = path.tenant\n")
-	s.add("    WHERE path.descendant_id = r.descendant_id AND path.tenant = r.tenant\n")
-	s.add("      AND path.depth <= r.depth\n")
+	s.add("    FROM " + ct.relationsTbl + " AS bd\n")
+	s.add("    JOIN " + ct.nodesTbl + " AS b ON b.node_id = bd.ancestor_id AND b.tenant = bd.tenant\n")
+	s.add("    WHERE bd.descendant_id = r.descendant_id AND bd.tenant = r.tenant\n")
+	s.add("      AND bd.depth <= r.depth\n")
 	s.add("      AND "+notMatch+"\n  )", nargs...)
 	return s.b.String(), s.args
 }

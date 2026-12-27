@@ -33,9 +33,16 @@ var ErrNoAncestors = errors.New("no ancestors given")
 // ancestor that does not match selects nothing in the pruning form.
 //
 // The slice form binds one value per ancestor, within the databases' limits of bound values
-// (SQLite 32766, PostgreSQL and MariaDB 65535 per statement). On PostgreSQL gorm also rewrites the
-// placeholders of an embedded subquery one by one, which gets slow beyond a few thousand values:
-// about 0.1 s for 10,000 and 1 s for 30,000 per statement. Use SubtreeIDsOf for large sets.
+// (SQLite 32766, MariaDB 65535 per statement). Use SubtreeIDsOf for large sets.
+//
+// On PostgreSQL the subquery holds the ancestor ids and the depth bounds as literals, so that
+// PostgreSQL plans for them: a prepared statement that PostgreSQL runs with a generic plan, made
+// without the values, read the subtree of the virtual root 15 times slower. So each distinct list
+// of ancestors gives your outer query a distinct SQL text. In gorm's PrepareStmt mode that is one
+// cached prepared statement per list. If your outer query runs in that mode, build the Tree on a
+// handle in that mode as well: the Tree then keeps the values bound. Bound values on PostgreSQL are
+// limited to 65535 per statement, and gorm rewrites the placeholders of an embedded subquery one
+// by one, which gets slow beyond a few thousand values: about 0.1 s for 10,000 and 1 s for 30,000.
 //
 // With a filter the subquery reads the node table. MariaDB accepts that inside an UPDATE or DELETE
 // on the node table, MySQL (accepted, untested) rejects it (error 1093); to keep such a statement

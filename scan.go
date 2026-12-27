@@ -2,6 +2,7 @@ package closuretree
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"math"
 	"reflect"
@@ -40,15 +41,17 @@ func validateItems(items any) error {
 }
 
 // scanEach runs the query and passes every row to add twice: as the scanned *Model and as the new
-// *T that toElem, built by modelToElem, makes of it. Rows are scanned with gorm's scanner into the
-// Tree's model, which gorm parsed in New. gorm skips the result columns the model has no field
-// for, such as cte_depth. The caller builds toElem before any query, so an element type that
-// cannot take the model's fields fails first; an error of toElem, a value out of range, stops the
-// read at that row and is returned as it is. errLabel starts the error of a failed query
+// *T that toElem, built by modelToElem, makes of it. Rows are scanned into the Tree's model, which
+// gorm parsed in New, the way gorm's Scan fills a slice of the model: the result columns are matched
+// to the model's fields once per query (scanFields), and each row is scanned through gorm's own
+// value pools and setters, so every type gorm reads (pointers, serializers, sql.Scanner types, times
+// stored as text) is read the same way. The result columns the model has no field for are
+// skipped. The caller builds toElem before any query, so an element type that cannot
+// take the model's fields fails first; an error of toElem, a value out of range, stops the read at
+// that row and is returned as it is. errLabel starts the error of a failed query
 // ("<errLabel>: <cause>").
 func (ct *Tree) scanEach(ctx context.Context, sqlstr string, args []any, toElem func(row reflect.Value) (reflect.Value, error), errLabel string, add func(elem, row reflect.Value)) (err error) {
-	db := ct.db.WithContext(ctx)
-	rows, err := db.Raw(sqlstr, args...).Rows()
+	rows, err := ct.db.WithContext(ctx).Raw(sqlstr, args...).Rows()
 	if err != nil {
 		return fmt.Errorf("%s: %w", errLabel, err)
 	}
@@ -59,9 +62,20 @@ func (ct *Tree) scanEach(ctx context.Context, sqlstr string, args []any, toElem 
 		}
 	}()
 
+	columns, err := rows.Columns()
+	if err != nil {
+		return fmt.Errorf("%s: %w", errLabel, err)
+	}
+	fields := scanFields(ct.schema, columns)
+	values := make([]any, len(columns))
+	for i, f := range fields {
+		if f == nil {
+			values[i] = new(any) // a column without a field is read and dropped
+		}
+	}
 	for rows.Next() {
 		row := reflect.New(ct.schema.ModelType)
-		if err := db.ScanRows(rows, row.Interface()); err != nil {
+		if err := scanRow(ctx, rows, row.Elem(), fields, values); err != nil {
 			return fmt.Errorf("failed to scan row: %w", err)
 		}
 		elem, err := toElem(row)
@@ -74,6 +88,61 @@ func (ct *Tree) scanEach(ctx context.Context, sqlstr string, args []any, toElem 
 		return fmt.Errorf("row iteration error: %w", err)
 	}
 	return nil
+}
+
+// scanFields returns the readable field of s for each result column, nil for a column without
+// one, by the rule of gorm's Scan: a column goes to the field LookUpField finds for its name, and a
+// column name that appears again goes to the next readable field with that column name, or, when
+// there is none, to the same field again, so that the later column wins. The parent the reads
+// compute comes last for that reason: it wins over a leftover physical parent_id column.
+func scanFields(s *schema.Schema, columns []string) []*schema.Field {
+	fields := make([]*schema.Field, len(columns))
+	matched := make(map[string]int, len(columns))
+	for i, column := range columns {
+		field := s.LookUpField(column)
+		if field == nil || !field.Readable {
+			continue
+		}
+		fields[i] = field
+		count, seen := matched[column]
+		if !seen {
+			matched[column] = 1
+			continue
+		}
+		for _, f := range s.Fields {
+			if f.DBName == column && f.Readable {
+				if count == 0 {
+					matched[column]++
+					fields[i] = f
+					break
+				}
+				count--
+			}
+		}
+	}
+	return fields
+}
+
+// scanRow scans the current row of rows into the struct v, as gorm's Scan does for one element:
+// each column with a field is scanned into a value of that field's pool and set with the field's
+// setter; values holds the destinations of the columns without one, which scanEach allocated once.
+func scanRow(ctx context.Context, rows *sql.Rows, v reflect.Value, fields []*schema.Field, values []any) error {
+	for i, f := range fields {
+		if f != nil {
+			values[i] = f.NewValuePool.Get()
+		}
+	}
+	err := rows.Scan(values...)
+	for i, f := range fields {
+		if f == nil {
+			continue
+		}
+		if err == nil {
+			err = f.Set(ctx, v, values[i])
+		}
+		f.NewValuePool.Put(values[i])
+	}
+	return err
 }
 
 // fieldCopy copies one model field into the element field at dst.
